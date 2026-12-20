@@ -6,3 +6,41 @@ __pycache__/
 *.sqlite3-shm
 *.sqlite3-wal
 python/
+
+# Local Python and test results
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local settings and credentials
+.env
+.env.*
+!.env.example
+*.key
+*.p12
+*.pfx
+*.pem
+/secrets/
+
+# Local database copies and private material
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-journal
+/backups/
+/private/
+/local/
+*.dump
+/MKIA_TZ_Architecture_v*
+
+# Editors and packaging
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+/MKIA_RepoPrep*.patch
+/MKIA_RepoPrep*.zip
