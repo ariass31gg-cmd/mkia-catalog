@@ -1,113 +1,223 @@
 # Карта HTTP API прототипа
 
-[Описание прототипа](prototype.md) · [Сервер](../server.py) · [Клиент](../static/app.js) · [План проверок](pr-01.md)
+[Описание прототипа](prototype.md) · [Сервер](../server.py) · [Клиент](../static/app.js) · [Просмотр](../static/viewer.js) · [План проверок](pr-01.md)
 
-Срез `c1f1f80312ed`. В таблицах указаны пути после `/api`. Всего 45 операций — 17 GET, 18 POST, 4 PATCH и 6 DELETE. Статические файлы и варианты строки запроса исключены. Это описание существующего контракта до миграции.
+Локальный прототип на SQLite, срез `c1f1f80312ed`. В таблицах опущен префикс `/api`. **45 операций** — 17 GET, 18 POST, 4 PATCH и 6 DELETE. Статика и варианты строки запроса в подсчёт не входят.
 
-- GET принимает параметры запроса. Для остальных методов используется JSON-объект размером от 1 байта до 1 МиБ включительно, кроме двух загрузок через multipart/form-data. Нарушение ограничения JSON даёт 400. Обязательные поля перечислены без скобок, необязательные — в квадратных скобках. В пути `{id}` обозначает идентификатор объекта.
-- Успешный POST возвращает 201, в том числе для расчёта состава. Остальные успешные JSON-ответы возвращают 200. Среди типовых ошибок — 400 при неверном вводе, 404 при отсутствии объекта, 409 при конфликте, 413 при недопустимой длине multipart-запроса. Тело ошибки обычно содержит поле `error`.
-- Последняя колонка указывает вызывающий код и номер **планируемой** проверки PR 01. Автоматическое покрытие пока не подтверждено ни для одного маршрута.
+[Handler.dispatch](../server.py#L466) передаёт GET в [read](../server.py#L527). Создание и редактирование четырёх типов объектов, два переименования файлов и выбор текущей версии проходят через [write](../server.py#L637). Для загрузок, переносов, удаления и пакетных действий есть отдельные обработчики. Ссылки в колонке «Клиент» ведут к месту вызова. В последней колонке даны ссылки на тестовые методы и перечислены проверенные свойства. Часть запросов и проверок выполняется в `setUp` и общих функциях теста. [HTTP-клиент](../tests/support.py) сверяет статус каждого ответа.
+
+## Общие правила
+
+- `{id}` в пути — одна или несколько цифр. Тип объекта задаёт путь. `files` означает отдельные версии, `attachments` — обычные вложения. Квадратные скобки обозначают необязательное поле. Условно обязательные поля загрузки отмечены отдельно. Прочерк означает отсутствие дополнительных параметров.
+- GET не меняет каталог. Клиент отправляет запрос без тела. Сервер берёт первое непустое значение каждого параметра через `parse_qs`, по умолчанию пустую строку.
+- Для POST, PATCH и DELETE [api](../static/app.js#L17) отправляет JSON-объект (`application/json`), кроме двух POST с `FormData`. Даже без полей требуется `{}`. [json_body](../server.py#L442) проверяет `Content-Length` от 1 до 1 048 576 байт включительно и разбирает тело без проверки MIME-типа. Сервер возвращает 400 при отсутствии длины, выходе за эти границы, ошибке разбора JSON или передаче значения другого типа вместо объекта.
+- Успешный POST возвращает **201**, включая расчёт пакета. Остальные успешные JSON-ответы — **200**. [send_json](../server.py#L433) выставляет `Content-Type: application/json; charset=utf-8`, `Content-Length` в байтах и `Cache-Control: no-store`. Двоичные ответы описаны отдельно.
+- Ошибка `Problem` возвращает JSON с полем `error` и иногда дополнительными данными. Неверные поля дают 400, нарушение ограничения целостности SQLite — 409, необработанное исключение — 500 (в том числе при нечисловом `Content-Length`). Изменения незавершённой транзакции при исключении откатываются. Для неизвестного пути внутри `/api/` GET и POST/PATCH с корректным JSON дают 404, DELETE — 405.
+- [field](../server.py#L141) заменяет ложное значение пустой строкой, остальные значения приводит к строке, убирает пробелы по краям и проверяет длину в символах. Пустое обязательное значение даёт 400. [positive](../server.py#L150) принимает положительное целое из 1–9 цифр, включая запись строкой с ведущими нулями. Это правило действует для переданных ID в теле и ручного номера изделия. Пропущенная или ложная необязательная ссылка на родителя (`null`, `""`, числовой `0`) означает корень.
+- Когда сервер принимает `project_id` и необязательный `folder_id` для выбора места, он вызывает [project_folder](../server.py#L156). Несуществующий проект даёт 404, отсутствующая или чужая папка при указанном ID — 400. Для ссылки на группу проектов [project_group](../server.py#L272) возвращает 404, если группа не найдена.
 
 ## Чтение каталога
 
-| Метод и путь | Ввод | Результат | Клиент и задача |
-| --- | --- | --- | --- |
-| `GET /state` | — | Проекты, группы, папки, вложения, изделия, category_count | refresh · 04 |
-| `GET /categories` | [parent, q] | Список дочерних категорий или поиск по коду и названию | setupPicker · 05 |
-| `GET /category-path` | [code] | Путь по префиксам кода. Без кода пустой список, для отсутствующих префиксов возвращается null | setupPicker · 05 |
-| `GET /suggest` | category, [serial, exclude] | next, available, existing. Номер не резервируется | itemDialog · 05 |
-| `GET /find-number` | [name] | Без имени или совпадения recognized=false. При совпадении category, serial, execution, existing | itemDialog · 05 |
-| `GET /search` | [q] | Найденные изделия, при пустом запросе пустой список | renderSearch · 05 |
-| `GET /items/{id}` | ID изделия | item, versions, sequences, groups | detail · 07 |
+| Метод и путь | Параметры запроса | Ответ 200 и особые ошибки | Клиент | Что проверяют тесты |
+| --- | --- | --- | --- | --- |
+| `GET /state` | — | Массивы `projects`, `project_groups`, `folders`, `attachments`, `items` и число `category_count`. Байтов файлов нет | [refresh](../static/app.js#L183) | [`test_clean_start_and_cleanup`](../tests/test_harness.py#L39), [`test_move_and_delete_subtree`](../tests/test_batch.py#L289) — Пять пустых списков и число категорий при старте, состав дерева после записи |
+| `GET /categories` | `[parent]`, `[q]` | Без поиска — дочерние категории `parent` в порядке кода. Без обоих параметров — строки с `parent=""`. Непустой `q` имеет приоритет | [setupPicker → loadLevel](../static/app.js#L327), [find](../static/app.js#L343) | [`test_category_tree_and_search`](../tests/test_catalog.py#L88), [`test_initialize_twice`](../tests/test_harness.py#L56) — Уровни, порядок кодов, поиск по префиксу, названию и альтернативе, отсутствие дублей |
+| `GET /category-path` | `[code]` | Массив категорий по префиксам длины от 2 до длины кода. Пропуски дают `null`, без кода или при длине менее 2 — `[]` | [setupPicker → setCode](../static/app.js#L337), [referenceDialog](../static/app.js#L387) | [`test_category_tree_and_search`](../tests/test_catalog.py#L88) — Все пять уровней по коду и пустой ответ без кода |
+| `GET /suggest` | `category`, `[serial]`, `[exclude]` | `next`, `available`, `existing`. Нет категории, неверный код или недопустимый `serial` — 400. Резервирования нет | [itemDialog → check](../static/app.js#L360) | [`test_registration_and_retirement`](../tests/test_catalog.py#L132), [`test_edit_number_before_upload`](../tests/test_catalog.py#L171) — Повтор подсказки, занятый и выбывший номера, следующий номер, исключение своего ID |
+| `GET /find-number` | `[name]` | Без имени или совпадения только `recognized=false`. Иначе `recognized=true`, строки `category`, `serial`, `execution` и `existing` | [itemDialog → parse-name](../static/app.js#L364) | [`test_find_number`](../tests/test_catalog.py#L113) — Без имени, свободное обозначение с исполнением, затем совпадение с изделием |
+| `GET /search` | `[q]` | До 500 разных изделий, отсортированных по имени. Без `q` или при пустом поиске — `[]` | [renderSearch](../static/app.js#L179) | [`test_item_search`](../tests/test_catalog.py#L194) — Пустой запрос, имя, обозначение, оба имени файла, текст изменений, число версий и формат |
+| `GET /items/{id}` | — | `item`, `versions`, `sequences`, `groups`. Нет изделия — 404 | [detail](../static/app.js#L172), [moveDialog](../static/app.js#L211), [renameFileDialog](../static/app.js#L316), [uploadDialog](../static/app.js#L368), [edit-item](../static/app.js#L391) | [`test_current_modes_by_group`](../tests/test_versions.py#L132), [`test_delete_item`](../tests/test_batch.py#L202) — Изделие, версии, группы и счётчики, 404 после удаления |
+
+Оба поиска обрезают пробелы по краям `q` и применяют `casefold`. В справочнике цифровой запрос ищет начало кода, прочие — подстроку в `name` или `alternatives`. Поиск выдаёт до 100 строк по длине кода, затем по коду. У списка дочерних категорий этого лимита нет. Строка категории содержит `code`, `parent`, `level`, `name`, `alternatives`, `status`, `source_lines`.
+
+`/search` ищет по имени изделия, `mark`, материалу, описанию, имени проекта, обозначению, исходному и присвоенному именам версии, тексту изменений. Вложения клиент фильтрует сам по `/state`. В списках изделий `/state` и `/search` к полям `items` добавлены `designation`, `project_name`, `category_name`, `version_count` и `formats` (разные расширения через запятую либо `null`).
+
+В ответе `/items/{id}` поле `item` — результат [get_item](../server.py#L166), то есть строка `items` с `designation`, `project_name`, `category_name` и `category_status`. Ниже такой ответ назван **карточкой**. В `versions` входят все поля [версии](../server.py#L48), кроме `content`, а также `custom_base`, `current_mode`, `current_id`, `latest` и `current`. В `sequences` для каждой пары `doc_kind`, `extension` указан `last_version`, в `groups` для этой пары — `custom_base`, `current_mode`, `current_id`.
+
+### Обозначение и доступность номера
+
+Для `/suggest`, создания и изменения изделия нужен существующий шестизначный код `category` уровня 5. Пара `(category, serial)` общая для всех проектов и исполнений. [next_serial](../server.py#L198) прибавляет единицу к максимуму среди действующих и выбывших номеров категории. Строка `next` содержит минимум три цифры, начиная с `001`. Если свободный номер меньше предложенного, его можно указать вручную.
+
+В `/suggest` признак `available` относится к введённому `serial`, а при его отсутствии — к предложенному. Цифровой `exclude` исключает из проверки конфликта действующее изделие с этим ID, не влияет на `next` и выбывшие номера. Нечисловой `exclude` игнорируется.
+
+[Распознавание имени](../server.py#L421) ищет в имени файла без пути и распознанного расширения фрагмент `МКИА.987654.001-А1` без учёта регистра. Код содержит шесть цифр, номер — не менее трёх. В необязательном исполнении после дефиса распознаются латинские и русские буквы, цифры и точки. Если исполнения нет, возвращается `""`. Существование категории и допустимость номера для регистрации здесь не проверяются.
+
+[code_conflict](../server.py#L204) заполняет `existing` одинаково в подсказке, при распознавании и при конфликте регистрации. Свободной паре соответствует `null`, занятой — запись `items` с `designation`, выбывшей — `category`, `serial`, `name`, `designation`, `retired_at`, `retired=true` и `id=null`. Удаление изделия, в том числе вместе с деревом, или смена пары сохраняет старую пару в `retired_codes`. Заново присвоить её нельзя.
 
 ## Создание и редактирование
 
-| Метод и путь | Ввод | Результат | Клиент и задача |
-| --- | --- | --- | --- |
-| `POST /project-groups` | name, [parent_id] | Создание группы, id | projectGroupDialog · 06 |
-| `PATCH /project-groups/{id}` | name | Новое имя группы, id | projectGroupDialog · 06 |
-| `POST /projects` | name, [description, group_id] | Создание проекта, id | projectDialog · 06 |
-| `PATCH /projects/{id}` | name, [description] | Имя и описание, id | projectDialog · 06 |
-| `POST /folders` | project_id, name, [folder_id] | Создание вложенной папки, id | folderDialog · 06 |
-| `PATCH /folders/{id}` | name | Новое имя папки, id | folderDialog · 06 |
-| `POST /items` | Поля изделия, [serial] | Созданная карточка. При занятом номере 409 | itemDialog · 05 |
-| `PATCH /items/{id}` | Поля изделия, serial | Обновлённая карточка. Конфликт обозначения даёт 409 | itemDialog · 05 |
+| Метод и путь | Поля JSON | Результат и изменение | Клиент | Что проверяют тесты |
+| --- | --- | --- | --- | --- |
+| `POST /project-groups` | `name`, `[parent_id]` | Создаёт группу в родительской группе или корне. Возвращает `id` | [projectGroupDialog](../static/app.js#L313) | [`test_group_and_project_moves`](../tests/test_tree.py#L75) — В `setUp` сверяются ID, имя и родитель корневой и вложенной групп |
+| `PATCH /project-groups/{id}` | `name` | Меняет только имя, переданный формой `parent_id` игнорирует. Возвращает `id` | [projectGroupDialog](../static/app.js#L313) | [`test_group_and_project_moves`](../tests/test_tree.py#L75) — ID, новое имя и сохранение связей |
+| `POST /projects` | `name`, `[description]`, `[group_id]` | Создаёт проект в группе или корне. Возвращает `id` | [projectDialog](../static/app.js#L312) | [`test_group_and_project_moves`](../tests/test_tree.py#L75), [`test_independent_servers`](../tests/test_harness.py#L63) — Поля и группа в `setUp`, конфликт имени 409 и отдельное состояние двух серверов |
+| `PATCH /projects/{id}` | `name`, `[description]` | Заменяет имя и описание, пропуск очищает описание. Группа не меняется. Возвращает `id` | [projectDialog](../static/app.js#L312) | [`test_group_and_project_moves`](../tests/test_tree.py#L75) — ID, замена имени и описания без смены группы |
+| `POST /folders` | `project_id`, `name`, `[folder_id]` | Создаёт папку с `parent_id` из `folder_id` либо в корне проекта. Возвращает `id` | [folderDialog](../static/app.js#L317) | [`test_folder_subtree_move`](../tests/test_tree.py#L175), [`test_create_with_foreign_parent`](../tests/test_tree.py#L215) — ID и родитель в дереве, 400 для чужой папки без изменения дерева |
+| `PATCH /folders/{id}` | `name` | Меняет только имя, игнорирует `project_id` и `folder_id` из формы. Возвращает `id` | [folderDialog](../static/app.js#L317) | [`test_folder_subtree_move`](../tests/test_tree.py#L175) — ID, новое имя вложенной папки, дерево и байты до переноса |
+| `POST /items` | Поля изделия, `[serial]` | Регистрирует изделие и возвращает карточку. Занятая пара — 409 с `existing` и `next` | [itemDialog](../static/app.js#L356) | [`test_registration_and_retirement`](../tests/test_catalog.py#L132), [`test_intermediate_category_rejected`](../tests/test_catalog.py#L126) — Нумерация между проектами и категориями, 409 при повторе, 400 для промежуточного уровня |
+| `PATCH /items/{id}` | Поля изделия, `serial` | Заменяет поля и возвращает карточку. Занятая пара — 409 с `existing` без `next` | [itemDialog](../static/app.js#L356) | [`test_edit_number_before_upload`](../tests/test_catalog.py#L171), [`test_identity_locked_with_document`](../tests/test_catalog.py#L214), [`test_identity_after_last_version_deleted`](../tests/test_catalog.py#L242) — Смена пары и 409 при возврате, запрет смены пяти полей с документом, правка после удаления последней версии |
 
-Поля изделия — `name`, `category`, `kind`, `project_id` и необязательные `folder_id`, `execution`, `material`, `mark`, `description`. Вид изделия — `detail`, `assembly`, `complex` или `kit`. Для PATCH передавайте полное состояние формы. Пока есть хотя бы одна версия, нельзя менять код, номер, исполнение, вид и префикс. Прежняя пара кода и номера при её изменении выбывает из оборота.
+Имя группы, проекта или папки обязательно, до 140 символов. Описание проекта — до 3000. Совпадение имени группы среди соседей, проекта во всём каталоге или папки среди соседей одного проекта даёт 409 (SQLite `NOCASE`). Для PATCH с корректными полями и допустимым положительным ID отсутствующий объект даёт 404.
 
-### Проверки полей и конфликты
+**Исключение для группы проектов.** [Проверка ID](../server.py#L643) использует `project_group` и ограничивает положительный ID девятью цифрами. Для `PATCH /api/project-groups/0` с телом `{"name":"Zero"}` в пустом каталоге по аналогии с отсутствующей группой ожидается 404. Фактически сервер возвращает 200 и `{"id":0}`. При нуле поиск группы пропускается, число обновлённых строк не проверяется. Список `project_groups` в `/state` остаётся пустым.
 
-- Поиск категорий по `q` имеет приоритет над `parent` и возвращает до 100 совпадений. Поиск изделий ограничен 500 результатами. Вложения клиент фильтрует отдельно по данным `/state`.
-- Для предложения номера и регистрации нужен существующий шестизначный код уровня 5. Неверный код даёт 400. В `/suggest` поле `next` содержит строку минимум из трёх цифр, а `available` относится к проверяемому номеру. Для выбывшего номера в `existing` указаны `retired=true` и `id=null`.
-- При занятом обозначении создание изделия возвращает 409 с `existing` и `next`, редактирование возвращает 409 с `existing`. При отсутствии запрошенного изделия сервер возвращает 404.
-- Предел имени группы, проекта или папки — 140 символов, изделия — 180. Пропущенное описание при редактировании проекта заменяется пустой строкой. Конфликт уникальных имён даёт 409. Отсутствующий проект даёт 404, папка вне переданного проекта — 400.
+**Поля изделия** для обоих методов
+
+- Обязательны `project_id`, `name` до 180 символов, `category` и `kind` из `detail`, `assembly`, `complex`, `kit`.
+- Необязательны `folder_id`, тексты `material` и `mark` до 100 символов каждый, `description` до 3000 и `execution` до 20. В исполнении допустимы латинские и русские буквы, цифры и точка. В префиксе `mark` запрещены управляющие и специальные символы из списка для имён файлов ниже.
+- В POST при отсутствии или ложном значении `serial` сервер сам назначает следующий номер. Например, число `0` включает автоматический выбор, строка `"0"` даёт 400. [Форма](../static/app.js#L353) требует номер и заполняет его из подсказки. В PATCH номер обязателен.
+- PATCH заменяет все перечисленные поля. Пропущенные необязательные тексты становятся пустыми, отсутствие `folder_id` помещает изделие в корень переданного проекта. Пока у изделия есть хотя бы одна версия, попытка изменить `category`, `serial`, `execution`, `kind` или `mark` даёт 400, если раньше не выявлен конфликт номера. Это касается и пропуска непустого `execution` или `mark`. Имя, материал, описание, проект и папку менять можно. После выбытия всех версий ограничение снимается. Смена только исполнения не освобождает и не списывает пару.
+
+Пример `POST /api/items` с автоматическим выбором номера для вымышленного проекта 7 и категории уровня 5
+
+```json
+{"project_id": 7, "name": "Пробная деталь", "category": "987654", "kind": "detail"}
+```
 
 ## Файлы и версии
 
-| Метод и путь | Ввод | Результат | Клиент и задача |
-| --- | --- | --- | --- |
-| `POST /items/{id}/versions` | Multipart — file, doc_kind, document_date, [author, changes, custom_base, custom_confirm] | Новая версия, id, filename, version. Со второй загрузки нужны changes | uploadDialog · 07 |
-| `POST /attachments` | Multipart — file, name, project_id, [folder_id, author, description] | Созданное вложение и метаданные | attachmentDialog · 08 |
-| `POST /attachments/{id}/rename` | name, [author, description] | Обновлённое вложение | attachmentDialog · 08 |
-| `POST /files/{id}/rename` | confirm=true, [custom_base] | Изменение базы имени группы, id. Пустое имя восстанавливает стандартное | renameFileDialog · 07 |
-| `POST /files/{id}/current` | mode | Смена режима группы, id. В manual закрепляется указанная версия | current-auto и data-current-file · 07 |
-| `GET /download/{id}` | ID версии | Скачивание оригинала | versionActions · 08 |
-| `GET /preview/{id}` | ID версии, [Range] | Просмотр PDF или STL | viewer.js · 08 |
-| `GET /attachment-download/{id}` | ID вложения | Скачивание оригинала | attachmentActions · 08 |
-| `GET /attachment-preview/{id}` | ID вложения, [Range] | Просмотр PDF или STL | preview-attachment · 08 |
+| Метод и путь | Тело | Результат и изменение | Клиент | Что проверяют тесты |
+| --- | --- | --- | --- | --- |
+| `POST /items/{id}/versions` | Multipart — `file`, `doc_kind`, `document_date`, `[author]`, `changes` с версии 2, `[custom_base]`, `custom_confirm=yes` при своей основе | Записывает версию и продвигает счётчик группы. Возвращает `id`, `filename`, `version` | [uploadDialog](../static/app.js#L372) | [`test_missing_changes_preserves_number`](../tests/test_versions.py#L123), [`test_custom_name_on_upload`](../tests/test_versions.py#L166) — 400 без описания V2 или подтверждения имени, повтор с номером 2, имена и байты группы |
+| `POST /attachments` | Multipart — `file`, `name`, `project_id`, `[folder_id]`, `[author]`, `[description]` | Создаёт вложение без версий, возвращает его метаданные | [attachmentDialog](../static/app.js#L314) | [`test_pdf`](../tests/test_files.py#L134), [`test_invalid_pdf`](../tests/test_files.py#L205), [`test_invalid_stl`](../tests/test_files.py#L208) — Имя, размер и метаданные в состоянии, приём тех же байтов, что отклонены для версии |
+| `POST /attachments/{id}/rename` | JSON — `name`, `[author]`, `[description]` | Заменяет имя, автора и описание одного вложения. Пропущенные `author` и `description` очищает. Возвращает метаданные | [attachmentDialog](../static/app.js#L314) | [`test_rename_attachment`](../tests/test_files.py#L143) — Замена имени, автора и описания, сохранение ID, расширения и содержимого |
+| `POST /files/{id}/rename` | JSON — `confirm=true`, `[custom_base]` | Заменяет основу имени во всей группе с сохранением номеров и расширения. Пустая или пропущенная основа возвращает стандартное имя. Ответ — `id` версии | [renameFileDialog](../static/app.js#L316) | [`test_rename_and_restore_group`](../tests/test_versions.py#L148) — 400 без подтверждения, переименование и восстановление имён группы, соседние группы без изменений |
+| `POST /files/{id}/current` | JSON — `mode` | Меняет `current_mode` и `current_id` группы. Ответ — `id` версии из пути | [current-auto](../static/app.js#L390), [data-current-file](../static/app.js#L393) | [`test_current_modes_by_group`](../tests/test_versions.py#L132) — ID, режимы `auto`, `manual` и `none`, флаги `latest` и `current` после загрузок, независимость групп |
 
-Режимы — `auto`, `manual`, `none`. Для новой версии дата вводится в формате ГГГГ-ММ-ДД. Вид документа берётся из `DOCS` в сервере. При передаче `custom_base` во время загрузки необходимо `custom_confirm=yes`. При переименовании вложения пропущенные `author` и `description` очищаются. Неверный режим, отсутствие обязательного описания изменений или подтверждения переименования дают 400. Конфликт имён даёт 409.
+Отсутствующее изделие, версия или вложение даёт 404. Недопустимые поля, режим, имя или отсутствие обязательного подтверждения — 400. При переименовании группы `confirm` должен быть логическим `true`. Конфликты имён при загрузке и переименовании дают 409. Для имени, автора и описания вложения при переименовании действуют те же ограничения, что при загрузке.
 
-Обе загрузки требуют положительного `Content-Length` строго меньше 201 МиБ. Нарушение этого условия даёт 413. После разбора формы пустой файл, файл больше 200 МиБ или недопустимое расширение дают 400. При загрузке версии проверяются начальные байты PDF и признаки формата STL. Для обычного вложения такие проверки отсутствуют.
+### Правила двух загрузок
 
-При чтении сервер формирует `Content-Disposition` с именем, `Content-Length`, `Content-Type` и `X-Content-Type-Options`. Для скачивания используется attachment, для просмотра — inline. Просмотр поддерживает диапазон байтов с ответом 206 и `Content-Range`. Для просмотра сервер объявляет `Accept-Ranges: bytes`. Недопустимый диапазон даёт 416 с `Content-Range: bytes */<размер>` и пустым телом. Скачивание игнорирует Range. Неподдерживаемый формат просмотра даёт 415, отсутствующий файл — 404. При успехе PDF получает `application/pdf`, остальные файлы — `application/octet-stream`. Имя передаётся в `filename*` в кодировке UTF-8, заголовок `X-Content-Type-Options` имеет значение `nosniff`.
+1. [upload](../server.py#L897) и [upload_attachment](../server.py#L877) принимают `multipart/form-data`. Для **всего тела** требуется `0 < Content-Length < 201 МиБ` с учётом полей и разделителей. Без длины или при выходе за эти границы — **413**. После разбора требуется ровно одна часть `file` с непустым `filename`. Для **самого файла** допустимо от 1 байта до 200 МиБ включительно. Нарушение этих правил даёт **400**.
+2. Сервер нормализует исходное имя в NFC, отбрасывает путь и переводит последнее расширение в нижний регистр. Отсутствующее расширение или несовпадение с `[a-z0-9][a-z0-9_-]{0,15}` даёт 400. Прочие поля читаются по первому значению. `author` допускает до 100 символов, `description` вложения и `changes` версии — до 3000.
+3. **Вложение** требует `name`. Проверок содержимого PDF/STL и обозначения в имени нет. Имя уникально в папке или корне конкретного проекта (`NOCASE`). [Метаданные вложения](../server.py#L279) — `id`, `project_id`, `folder_id`, `filename`, `extension`, `original_name`, `author`, `description`, `uploaded_at`, `size`.
+4. **Версия** требует `doc_kind` из [DOCS](../server.py#L80) (`drawing`, `assembly`, `model`, `spec`, `schematic`, `other`) и дату, которую принимает `date.fromisoformat`. Форма передаёт `ГГГГ-ММ-ДД`. Расширение не привязано к виду документа. Для PDF первые пять байт должны быть `%PDF-`. Для STL принимается длина `84 + 50 × N` (число треугольников `N` в байтах 80–83, little-endian) либо начало `solid` в первых 84 байтах после удаления начальных пробельных символов и приведения к нижнему регистру. Несоответствие даёт 400.
+5. Если в исходном имени версии распознано другое обозначение, сервер даёт 409. Он сравнивает код, номер и только указанное в имени исполнение без учёта регистра. При передаче `custom_base` вместе с `custom_confirm=yes` эта проверка пропускается. Если поле `custom_base` передано, требуются непустая основа и `custom_confirm=yes`, иначе после проверки обозначения сервер вернёт 400. Новая основа применяется и к прежним версиям группы.
+6. Счётчик ведётся для `(item_id, doc_kind, extension)`. Для выдаваемого номера больше 1 обязательно непустое `changes`, даже если прежних версий в группе больше нет. При отказе с 400 номер не расходуется и переименование откатывается.
 
-## Перемещение
+### Имена и текущая версия
 
-| Метод и путь | Ввод | Результат | Клиент и задача |
-| --- | --- | --- | --- |
-| `POST /project-groups/{id}/move` | [parent_id] | Группа и новый родитель | moveDialog · 06 |
-| `POST /projects/{id}/move` | [group_id] | Проект и новая группа | moveDialog · 06 |
-| `POST /folders/{id}/move` | project_id, [folder_id] | Изменённая папка. Проект меняется у потомков | moveDialog · 06 |
-| `POST /items/{id}/move` | project_id, [folder_id] | Карточка по новому месту | moveDialog · 06 |
-| `POST /files/{id}/move` | item_id | Новая привязка, имя и номер версии | moveDialog · 09 |
-| `POST /attachments/{id}/move` | project_id, [folder_id] | Изменённое вложение | moveDialog · 06 |
+[clean_base](../server.py#L243) убирает пробелы по краям и совпадающее расширение, у версии также отбрасывает конечное `_v` с цифрами. Основа ограничена 200 символами, в конце нельзя оставлять точку или пробел. Запрещены символы `<`, `>`, `:`, `"`, `/`, обратная косая черта, вертикальная черта, `?`, `*` и управляющие символы U+0000–U+001F. Вложение получает своё расширение обратно, суффикс версии у него не удаляется.
 
-Перенос группы или папки в себя либо своего потомка даёт 400. При конфликте имён в месте назначения сервер возвращает 409. Перенос версии в то же изделие даёт 400. При успешном переносе версии меняются привязка, имя и номер, ID и содержимое сохраняются. Ручное закрепление перенесённой версии в источнике снимается с переходом в `none`.
+У версии стандартная основа состоит из необязательного `mark` с пробелом, обозначения, подчёркивания и сокращения из `DOCS`. К основе добавляются суффикс `_v` с номером минимум из двух цифр и расширение с точкой, например `Проба_v01.pdf`. При переименовании [rename_document](../server.py#L254) сравнивает основы разных видов документа одного расширения в изделии. При загрузке и переносе проверяется итоговое имя среди версий изделия. Сравнение использует `casefold`.
 
-## Оценка и удаление
+[version_meta](../server.py#L180) ставит `latest` у наибольшего сохранившегося номера в группе. В `auto` (начальный режим) эта версия получает `current`, в `manual` закрепляется версия из пути, в `none` текущей нет. Только в `manual` хранится `current_id`, иначе он равен `null`. Удаление или перенос закреплённой версии переводит исходную группу в `none`. Настройки и счётчик сохраняются, пока существует изделие.
 
-| Метод и путь | Ввод | Результат | Клиент и задача |
-| --- | --- | --- | --- |
-| `GET /delete-impact/project-groups/{id}` | ID объекта | Имя и расширенные счётчики | deleteDialog · 10 |
-| `DELETE /project-groups/{id}` | confirm=true, expected | Удаление, deleted. Устаревший расчёт даёт 409 | deleteDialog · 10 |
-| `GET /delete-impact/projects/{id}` | ID объекта | Имя и счётчики | deleteDialog · 10 |
-| `DELETE /projects/{id}` | confirm=true, expected | Удаление, deleted. Устаревший расчёт даёт 409 | deleteDialog · 10 |
-| `GET /delete-impact/folders/{id}` | ID объекта | Имя и счётчики | deleteDialog · 10 |
-| `DELETE /folders/{id}` | confirm=true, expected | Удаление, deleted. Устаревший расчёт даёт 409 | deleteDialog · 10 |
-| `GET /delete-impact/items/{id}` | ID объекта | Имя и счётчики | deleteDialog · 10 |
-| `DELETE /items/{id}` | confirm=true, expected | Удаление, deleted. Устаревший расчёт даёт 409 | deleteDialog · 10 |
-| `GET /delete-impact/files/{id}` | ID объекта | Имя и счётчики | deleteDialog · 10 |
-| `DELETE /files/{id}` | confirm=true, expected | Удаление, deleted. Устаревший расчёт даёт 409 | deleteDialog · 10 |
-| `GET /delete-impact/attachments/{id}` | ID объекта | Имя и счётчики | deleteDialog · 10 |
-| `DELETE /attachments/{id}` | confirm=true, expected | Удаление, deleted. Устаревший расчёт даёт 409 | deleteDialog · 10 |
+### Скачивание и просмотр
 
-В `expected` передаются `folders`, `items`, `files` из предварительного ответа. Для `project-groups` добавляются `projects`, `project_groups`, `project_folders`. Имя объекта в `expected` не включается. Без `confirm=true` сервер возвращает 400. Сравниваются только счётчики. Изменение состава при тех же количествах таким сравнением не обнаруживается.
+| Метод и путь | Заголовок запроса | Ответ | Клиент | Что проверяют тесты |
+| --- | --- | --- | --- | --- |
+| `GET /download/{id}` | `Range` игнорируется | 200, вся версия | [versionActions](../static/app.js#L44), [openViewer](../static/viewer.js#L15) | [`test_pdf`](../tests/test_files.py#L134), [`test_stl`](../tests/test_files.py#L137), [`test_plain_file`](../tests/test_files.py#L140), [`test_delete_version`](../tests/test_batch.py#L209) — Байты, длина, тип, имя и игнорирование `Range`, 404 после удаления |
+| `GET /preview/{id}` | `[Range]` | 200 или 206, оригинал версии PDF/STL или его часть | [preview](../static/app.js#L391) → [openViewer](../static/viewer.js#L19) | [`test_pdf`](../tests/test_files.py#L134), [`test_stl`](../tests/test_files.py#L137), [`test_plain_file`](../tests/test_files.py#L140) — PDF и STL целиком и по трём видам диапазонов, заголовки и байты, 416 за концом, 415 для TXT |
+| `GET /attachment-download/{id}` | `Range` игнорируется | 200, всё вложение | [attachmentActions](../static/app.js#L143), [preview-attachment](../static/app.js#L390) → [openViewer](../static/viewer.js#L15) | [`test_pdf`](../tests/test_files.py#L134), [`test_stl`](../tests/test_files.py#L137), [`test_plain_file`](../tests/test_files.py#L140), [`test_delete_attachment`](../tests/test_batch.py#L214) — Байты, длина, тип, имя и игнорирование `Range`, 404 после удаления |
+| `GET /attachment-preview/{id}` | `[Range]` | 200 или 206, оригинал вложения PDF/STL или его часть | [preview-attachment](../static/app.js#L390) → [openViewer](../static/viewer.js#L19) | [`test_pdf`](../tests/test_files.py#L134), [`test_stl`](../tests/test_files.py#L137), [`test_plain_file`](../tests/test_files.py#L140) — PDF и STL целиком и по трём видам диапазонов, заголовки и байты, 416 за концом, 415 для TXT |
+
+[Обработчик выдачи](../server.py#L589) читает байты из SQLite. Для просмотра версии `openViewer` формирует URL сам, для вложения получает `url` и `downloadUrl` из клиента. [showPDF](../static/viewer.js#L35) передаёт URL в PDF.js, [showSTL](../static/viewer.js#L98) вызывает `fetch` без `Range`. Кнопки просмотра доступны только для PDF и STL.
+
+| Статус | Условие и тело | Заголовки обработчика |
+| --- | --- | --- |
+| 200 | Скачивание с любым `Range` или без него. Просмотр с пустым `Range` или без него. Все `N` байт | `Content-Length: N`. Только для просмотра — `Accept-Ranges: bytes`. Нет `Content-Range` |
+| 206 | Просмотр с одним допустимым диапазоном `a–b` включительно, даже если он охватил весь файл | `Content-Length: b-a+1`, `Accept-Ranges: bytes`, `Content-Range: bytes a-b/N` |
+| 416 | Неверный или невыполнимый диапазон просмотра. Тело пустое | Только `Content-Length: 0` и `Content-Range: bytes */N` помимо стандартных `Server` и `Date` |
+| 415 | Просмотр файла с расширением кроме `pdf` и `stl`, до разбора диапазона | JSON с `error` и общими заголовками JSON |
+| 404 | Нет версии или вложения при любом способе чтения | JSON с `error` и общими заголовками JSON |
+
+Для **200 и 206** также обязательны `X-Content-Type-Options: nosniff`, `Content-Type: application/pdf` для PDF или `application/octet-stream` для остальных файлов, включая STL. `Content-Disposition` содержит `attachment` при скачивании и `inline` при просмотре, затем `; filename*=UTF-8''` и URL-кодированное присвоенное имя.
+
+Нумерация байтов начинается с нуля. Допустимы `bytes=a-b`, `bytes=a-` и `bytes=-k` (последние `k` байт). Правая граница ограничивается `N-1`, длинный суффикс — размером файла. Несколько диапазонов, `bytes=-0`, начало за концом файла или после правой границы дают 416.
+
+Тело ответа 415 для обеих операций просмотра
+
+```json
+{"error": "Предпросмотр этого формата недоступен."}
+```
+
+## Одиночный перенос
+
+[move_object](../server.py#L737) получает JSON с назначением. Отсутствующий исходный объект или целевое изделие дают 404. Действуют общие проверки проекта, папки и группы. Перенос группы или папки в себя либо своего потомка даёт 400. Конфликт имён групп или папок среди новых соседей (`casefold`), версий в изделии либо вложений в одном месте даёт 409.
+
+| Метод и путь | Поля JSON | Ответ 201 и изменение | Клиент | Что проверяют тесты |
+| --- | --- | --- | --- | --- |
+| `POST /project-groups/{id}/move` | `[parent_id]` | Меняет родителя группы со всем поддеревом. Возвращает `id`, `parent_id` | [moveDialog](../static/app.js#L207) | [`test_group_and_project_moves`](../tests/test_tree.py#L75), [`test_group_cycle`](../tests/test_tree.py#L96), [`test_group_name_conflict`](../tests/test_tree.py#L99) — Новый родитель и корень, 400 при цикле, 409 при конфликте, сохранение дерева при отказах |
+| `POST /projects/{id}/move` | `[group_id]` | Меняет группу проекта. Возвращает `id`, `group_id` | [moveDialog](../static/app.js#L208) | [`test_group_and_project_moves`](../tests/test_tree.py#L75) — ID и группа после перемещения в другую группу и в корень |
+| `POST /folders/{id}/move` | `project_id`, `[folder_id]` | Меняет родителя и проект папки, обновляет проект подпапок, изделий и вложений поддерева. Возвращает `id`, `project_id`, `parent_id`, `name` | [moveDialog](../static/app.js#L220) | [`test_folder_subtree_move`](../tests/test_tree.py#L175), [`test_folder_cycle`](../tests/test_tree.py#L211), [`test_move_to_foreign_parent`](../tests/test_tree.py#L222), [`test_folder_name_conflict`](../tests/test_tree.py#L226) — Перенос потомков, обозначения и байты, 400 при цикле или чужом родителе, 409 при конфликте |
+| `POST /items/{id}/move` | `project_id`, `[folder_id]` | Меняет расположение изделия, сохраняет обозначение и версии. Возвращает карточку | [moveDialog](../static/app.js#L220) | [`test_item_move`](../tests/test_tree.py#L193) — Проект, папка, обозначение, история и байты |
+| `POST /files/{id}/move` | `item_id` | Меняет изделие версии. Возвращает `id`, `item_id`, `project_id`, `folder_id`, `filename`, `version` | [moveDialog](../static/app.js#L220) | [`test_move_to_auto_and_reuse_source`](../tests/test_version_move.py#L143), [`test_move_to_manual`](../tests/test_version_move.py#L160), [`test_move_to_none`](../tests/test_version_move.py#L164), [`test_repeat_move_preserves_both_cards`](../tests/test_version_move.py#L149) — V2 в цели, режимы, имя, ID, автор, байты, счётчик источника, повтор даёт 400 без изменений |
+| `POST /attachments/{id}/move` | `project_id`, `[folder_id]` | Меняет расположение вложения. Возвращает его метаданные | [moveDialog](../static/app.js#L220) | [`test_attachment_move`](../tests/test_tree.py#L201), [`test_attachment_name_conflict`](../tests/test_tree.py#L230) — Место, метаданные и байты, 409 при совпадении имён без изменения дерева |
+
+При переносе версии назначение определяет только `item_id`. Выбранный в форме проект помогает выбрать изделие. Сервер берёт проект и папку из целевой карточки, выделяет очередной номер в целевой группе и заново формирует имя. Номер и имя могут совпасть с прежними. ID, автор, байты и счётчик исходной группы сохраняются. Режимы текущей версии действуют в обеих группах.
+
+**Прежнее место.** При одиночном переносе проекта в ту же группу, включая корень, сервер выполняет `UPDATE` и возвращает 201 без смены группы. Для остальных пяти типов сервер возвращает 400. В пакете для всех шести типов такой корень увеличивает `skipped`.
+
+## Оценка и одиночное удаление
+
+[deletion_impact](../server.py#L307) возвращает `name` и счётчики. `files` суммирует версии и вложения. Для группы проектов есть три дополнительных счётчика — `projects`, `project_groups` (с самой группой) и `project_folders`. Для неё `folders = project_groups + project_folders`.
+
+Все шесть DELETE требуют JSON с логическим `confirm=true` и объектом `expected`. [deleteDialog](../static/app.js#L301) копирует в него ровно `folders`, `items`, `files`, для группы проектов ещё и три дополнительных счётчика. Поле `name` не входит. [delete_object](../server.py#L794) сначала проверяет подтверждение (иначе 400), затем пересчитывает оценку. Если объект отсутствует, оба метода дают 404. При отсутствии `expected`, лишнем или пропущенном ключе либо несовпадении значений DELETE даёт 409. При тех же количествах проверка не обнаруживает переименования или замены объектов.
+
+| Метод и путь | Ввод | Ответ 200 и изменение | Клиент | Что проверяют тесты |
+| --- | --- | --- | --- | --- |
+| `GET /delete-impact/project-groups/{id}` | — | Имя и шесть счётчиков по всему поддереву | [deleteDialog](../static/app.js#L295) | [`test_delete_project_group`](../tests/test_batch.py#L177) — Имя и шесть счётчиков поддерева, затем 404 |
+| `DELETE /project-groups/{id}` | `confirm`, `expected` | `deleted` с оценкой. Удаляет группы, проекты в них и содержимое | [deleteDialog](../static/app.js#L302) | [`test_delete_project_group`](../tests/test_batch.py#L177) — 400 без подтверждения, 409 при неверных количествах, сверка `deleted`, состава удалённых объектов и сохранности соседей |
+| `GET /delete-impact/projects/{id}` | — | Имя и количества папок, изделий и файлов проекта | [deleteDialog](../static/app.js#L295) | [`test_delete_project`](../tests/test_batch.py#L189) — Имя проекта и количества папок, изделий и файлов, затем 404 |
+| `DELETE /projects/{id}` | `confirm`, `expected` | `deleted` с оценкой. Удаляет проект со всем содержимым | [deleteDialog](../static/app.js#L302) | [`test_delete_project`](../tests/test_batch.py#L189) — 400 без подтверждения, 409 при неверных количествах, сверка `deleted`, состава удалённых объектов и сохранности соседей |
+| `GET /delete-impact/folders/{id}` | — | Имя и количества по поддереву, включая саму папку | [deleteDialog](../static/app.js#L295) | [`test_delete_folder`](../tests/test_batch.py#L195) — Имя и счётчики поддерева с корнем, затем 404 |
+| `DELETE /folders/{id}` | `confirm`, `expected` | `deleted` с оценкой. Удаляет папку со всем поддеревом | [deleteDialog](../static/app.js#L302) | [`test_delete_folder`](../tests/test_batch.py#L195), [`test_replaced_descendant_with_same_counts`](../tests/test_batch.py#L334) — 400 без подтверждения, 409 при неверных количествах, сверка `deleted`, состава удалённых объектов и сохранности соседей. Замена потомка при равных количествах допускает удаление |
+| `GET /delete-impact/items/{id}` | — | Имя, `folders=0`, `items=1`, `files` равно числу версий | [deleteDialog](../static/app.js#L295) | [`test_delete_item`](../tests/test_batch.py#L202) — Имя, ноль папок, одно изделие и число версий, затем 404 |
+| `DELETE /items/{id}` | `confirm`, `expected` | `deleted` с оценкой. Удаляет изделие вместе с версиями, настройками и счётчиками | [deleteDialog](../static/app.js#L302) | [`test_delete_item`](../tests/test_batch.py#L202) — 400 без подтверждения, 409 при неверных количествах, сверка `deleted`, состава удалённых объектов и сохранности соседей |
+| `GET /delete-impact/files/{id}` | — | Имя версии, `folders=0`, `items=0`, `files=1` | [deleteDialog](../static/app.js#L295) | [`test_delete_version`](../tests/test_batch.py#L209) — Имя, один файл, ноль папок и изделий, затем 404 |
+| `DELETE /files/{id}` | `confirm`, `expected` | `deleted` с оценкой. Удаляет только версию, снимает её ручное закрепление | [deleteDialog](../static/app.js#L302) | [`test_delete_version`](../tests/test_batch.py#L209), [`test_delete_pinned_version`](../tests/test_versions.py#L176), [`test_delete_latest_preserves_sequence`](../tests/test_versions.py#L184) — 400 без подтверждения, 409 при неверных количествах, сверка `deleted` и соседей, переход в `none` при удалении закреплённой версии, V3 после удаления V2 |
+| `GET /delete-impact/attachments/{id}` | — | Имя вложения, `folders=0`, `items=0`, `files=1` | [deleteDialog](../static/app.js#L295) | [`test_delete_attachment`](../tests/test_batch.py#L214) — Имя, один файл, ноль папок и изделий, затем 404 |
+| `DELETE /attachments/{id}` | `confirm`, `expected` | `deleted` с оценкой. Удаляет только вложение | [deleteDialog](../static/app.js#L302) | [`test_delete_attachment`](../tests/test_batch.py#L214) — 400 без подтверждения, 409 при неверных количествах, сверка `deleted`, состава удалённых объектов и сохранности соседей |
+
+Удаление физическое, вместе с байтами. Для каждого удаляемого изделия сохраняется выбывшая пара кода и номера. В `deleted` возвращается полная оценка до удаления, включая `name`.
+
+Пример тела DELETE для одной версии после получения её оценки
+
+```json
+{"confirm": true, "expected": {"folders": 0, "items": 0, "files": 1}}
+```
 
 ## Пакетные действия
 
-| Метод и путь | Ввод | Результат | Клиент и задача |
-| --- | --- | --- | --- |
-| `POST /batch/impact` | selection | Состав, корни, назначения, ограничения и token | batchImpact · 10 |
-| `POST /batch/move` | selection, token, targets | Перенос, moved, skipped, selected, root_count | batchMoveDialog · 10 |
-| `POST /batch/delete` | selection, token, confirm=true | Удаление, deleted со сводкой | batchDeleteDialog · 10 |
+| Метод и путь | Поля JSON | Ответ 201 и изменение | Клиент | Что проверяют тесты |
+| --- | --- | --- | --- | --- |
+| `POST /batch/impact` | `selection` | Рассчитывает сводку и `token` без изменения каталога | [batchImpact](../static/app.js#L247) | [`test_stale_token_and_retry`](../tests/test_batch.py#L268), [`test_replaced_descendant_with_same_counts`](../tests/test_batch.py#L334) — Две папки дают один корень и два объекта, токен меняется при добавлении и замене потомка |
+| `POST /batch/move` | `selection`, `token`, `targets` | Переносит корни с содержимым. Возвращает `moved`, `skipped`, `selected`, `root_count` | [batchMoveDialog](../static/app.js#L276) | [`test_stale_token_and_retry`](../tests/test_batch.py#L268), [`test_move_and_delete_subtree`](../tests/test_batch.py#L289), [`test_move_conflict_rolls_back`](../tests/test_batch.py#L316) — 409 со старым токеном, перенос после пересчёта, `moved=1` и `skipped=1` для двух корней, откат при конфликте |
+| `POST /batch/delete` | `selection`, `token`, `confirm=true` | Удаляет корни с содержимым. Возвращает `deleted` со сводкой до удаления | [batchDeleteDialog](../static/app.js#L256) | [`test_stale_token_and_retry`](../tests/test_batch.py#L268), [`test_move_and_delete_subtree`](../tests/test_batch.py#L289), [`test_replaced_descendant_with_same_counts`](../tests/test_batch.py#L334) — 400 без подтверждения, 409 при смене состава, сводка удаления и сохранность соседей |
 
-В `selection` передаётся от 1 до 5000 пар типа и идентификатора. Для `targets` применяются ключи `group` с полем `group_id`, `folder` с `project_id` и при необходимости `folder_id`, `item` с `item_id`. Сервер сравнивает наборы пар типа и ID для выделения, корней и затронутых объектов. Изменение этих наборов даёт 409. Имена, назначения и ревизии объектов в токен не входят. Ошибки выбора назначения или отсутствие подтверждения удаления дают 400. Значения `moved` и `skipped` учитывают корни, а не всех потомков.
+[batch_plan](../server.py#L379) принимает в `selection` от 1 до 5000 объектов с полями `type` и `id`. Типы — `project-groups`, `projects`, `folders`, `items`, `files`, `attachments`. Длину массива сервер проверяет до устранения дублей. Некорректный выбор даёт 400, отсутствие выбранного объекта — 409 для всех трёх операций.
 
-Пример синтетического тела для `POST /api/batch/impact`
+Пример тела `POST /api/batch/impact` для двух вымышленных папок
 
 ```json
-{"selection": [{"type": "folders", "id": 4}, {"type": "items", "id": 8}]}
+{"selection": [{"type": "folders", "id": 4}, {"type": "folders", "id": 8}]}
 ```
 
-Если изделие уже входит в выбранную папку, корень операции один. Этот запрос не удаляет объекты.
+Если папка 8 лежит в папке 4 и другого содержимого нет, то `selected=2`, `root_count=1`, `total=2`. Выбранный потомок обрабатывается вместе с предком. В сводке сервер разделяет выделение, корни и полный состав операции.
+
+- `selected` — число уникальных пар типа и ID. `root_count` и `root_counts` — количество выбранных объектов без выбранного предка, суммарно и по каждому из шести типов.
+- `total` учитывает все затронутые объекты по одному разу. `projects`, `project_groups`, `project_folders`, `folders`, `items`, `files` имеют тот же смысл, что при оценке группы проектов.
+- `destinations` перечисляет требуемые виды назначений по корням. `blocked` содержит ID затронутых `project-groups`, `projects`, `folders`, `items`, которые нельзя выбирать для назначения.
+- `token` — шестнадцатеричная строка SHA-256 от компактного JSON. Он содержит три отсортированных набора пар типа и ID для выделения, корней и всех затронутых объектов. Имена, ревизии и назначения в него не входят. При добавлении третьей папки под выбранным корнем старый токен даст 409.
+
+При переносе и удалении [batch_action](../server.py#L828) заново строит план и до проверки назначения или подтверждения сравнивает `token`. Пропущенный или несовпадающий токен даёт 409. Для удаления требуется логическое `confirm=true` (иначе 400). Для каждого корня сервер сам рассчитывает `expected` и применяет правила одиночного удаления.
+
+Для переноса нужен объект `targets` с отдельным объектом для каждого ключа из `destinations`.
+
+| Ключ | Типы корней | Поля назначения |
+| --- | --- | --- |
+| `group` | `project-groups`, `projects` | `[group_id]`, в том числе для родителя группы. `{}` означает корень |
+| `folder` | `folders`, `items`, `attachments` | `project_id`, `[folder_id]` |
+| `item` | `files` | `item_id` |
+
+Отсутствующее обязательное назначение или выбор затронутого объекта даёт 400. Действуют проверки назначения и конфликтов имён одиночного переноса, включая 404 и 409. `moved` и `skipped` считают только корни, их сумма равна `root_count`. Версии переносятся в порядке исходного изделия, вида, расширения и номера. Все изменения пакета проходят в одной транзакции. При ошибке откатывается весь пакет.
+
+## Границы автоматических проверок
+
+Набор охватывает все 45 сочетаний метода и пути локального сервера. Для проверки одного метода из корня используйте, например, `python -B -m unittest tests.test_catalog.CatalogTests.test_registration_and_retirement -v`. В таблицах показаны основные проверки. Описание остальных вариантов опирается на код обработчиков.
+
+- **Чтение и запись.** Нет отдельных тестов на пределы выдачи в 100 и 500 строк, пропуски в пути категории, границы размера JSON и многие неверные поля. Случай `PATCH /project-groups/0` воспроизведён отдельно и не закреплён в наборе.
+- **Обе загрузки.** [`test_empty_file`](../tests/test_files.py#L174) и [`test_missing_extension`](../tests/test_files.py#L177) проверяют 400 и отсутствие изменений. [`test_one_byte_file`](../tests/test_files.py#L180) сверяет скачанные байты. [`test_multipart_length`](../tests/test_files.py#L186) проверяет 413 при объявленной длине тела 0 и 201 МиБ. В наборе нет попыток загрузить файл размером ровно 200 МиБ или на байт больше. [`test_invalid_pdf`](../tests/test_files.py#L205) и [`test_invalid_stl`](../tests/test_files.py#L208) проверяют отказ для версии и приём тех же данных как вложения. Конфликт обозначения в имени и конфликты при переименовании не проверены.
+- **Выдача.** Для просмотра не проверены множественные диапазоны, нулевой суффикс, обрезка правой границы и 404. При скачивании проверено игнорирование одного диапазона.
+- **Перенос и удаление.** Вариант с прежним местом у проекта, пакетные назначения `group` и `item`, предел 5000 объектов и лишние и пропущенные ключи `expected` остаются вне набора. При замене дочерней папки другой с сохранением количеств одиночное удаление принимает прежние счётчики (200), пакетное со старым токеном отклоняется (409).
