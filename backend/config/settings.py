@@ -12,7 +12,7 @@ def required(name):
 
 SECRET_KEY = required("DJANGO_SECRET_KEY")
 ROOT_URLCONF = "config.urls"
-INSTALLED_APPS = ["django.contrib.contenttypes"]
+INSTALLED_APPS = ["django.contrib.contenttypes", "catalog"]
 
 DATABASES = {
     "default": {
