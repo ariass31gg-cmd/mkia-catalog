@@ -10,7 +10,7 @@ from .schema import TABLES, detect_profile
 class Snapshot:
     def __init__(self, db):
         self.profile = detect_profile(db)
-        self._db = db
+        self.connection = db
 
     def rows(self, table):
         """Stream named rows, including at most one original per result."""
@@ -21,7 +21,7 @@ class Snapshot:
             extra = ", '' AS mark"
         if table == "projects" and not self.profile.has_group_id:
             extra = ", NULL AS group_id"
-        return self._db.execute(f'SELECT *{extra} FROM "{table}"')
+        return self.connection.execute(f'SELECT *{extra} FROM "{table}"')
 
 
 @contextmanager
