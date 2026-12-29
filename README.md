@@ -10,6 +10,8 @@
 
 Для серверной версии выбрана **PostgreSQL**. В [PR 01](engineering/pr-01.md) зафиксировано поведение прототипа на SQLite. В [плане PR 02](engineering/pr-02.md) описаны задачи по переносу каталога на Django и PostgreSQL.
 
+**Совместная разработка PR 02** идёт в ветке `feature/secure-catalog`. Откройте [общий план](engineering/pr-02-team/README.md), [задания A](engineering/pr-02-team/A.md), [задания B](engineering/pr-02-team/B.md) или [карту переноса данных](engineering/PR02-01-migration-map.md).
+
 ## Быстрый старт
 
 | Вариант | Как запустить | Где сохраняются данные |
